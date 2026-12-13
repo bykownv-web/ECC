@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="theme-color" content="#071018">
+  <meta name="mobile-web-app-capable" content="yes">
+  <title>J.A.R.V.I.S.</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="apple-touch-icon" href="/icon-180.png">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="top">
+    <div>
+      <div class="brand">J.A.R.V.I.S.</div>
+      <div class="sub" id="sub">iPhone</div>
+    </div>
+    <button type="button" class="speak" id="speak-toggle" aria-pressed="true">Звук</button>
+  </header>
+
+  <main>
+    <section class="panel active" id="panel-chat">
+      <div id="messages" class="messages" aria-live="polite"></div>
+      <form id="chat-form" class="composer">
+        <button type="button" class="mic" id="mic" aria-pressed="false">Голос</button>
+        <input id="chat-input" type="text" enterkeyhint="send" autocomplete="off" placeholder="Команда или вопрос">
+        <button type="submit" class="send">ОК</button>
+      </form>
+    </section>
+
+    <section class="panel" id="panel-proc">
+      <form id="search-form" class="stack">
+        <label for="tags">Теги через запятую</label>
+        <input id="tags" type="text" value="проектор, мультимедиа">
+        <label class="check"><input id="fz44" type="checkbox" checked> 44-ФЗ</label>
+        <label class="check"><input id="fz223" type="checkbox" checked> 223-ФЗ</label>
+        <button type="submit" class="primary">Найти</button>
+      </form>
+      <p id="proc-status" class="status"></p>
+      <div id="proc-list" class="cards"></div>
+    </section>
+
+    <section class="panel" id="panel-tender">
+      <form id="tender-form" class="stack">
+        <label for="tender-number">Номер закупки или ссылка</label>
+        <input id="tender-number" type="text" inputmode="numeric" placeholder="19 цифр или ссылка ЕИС">
+        <button type="submit" class="primary">Разобрать</button>
+      </form>
+      <p id="tender-status" class="status"></p>
+      <pre id="tender-body" class="pre"></pre>
+    </section>
+
+    <section class="panel" id="panel-analyst">
+      <button type="button" class="primary" id="analyst-run">Оценить текущие закупки</button>
+      <p id="analyst-status" class="status"></p>
+      <pre id="analyst-body" class="pre"></pre>
+    </section>
+
+    <section class="panel" id="panel-settings">
+      <div class="stack">
+        <label for="token">Токен доступа</label>
+        <input id="token" type="password" autocomplete="off" placeholder="Вставьте токен с компьютера">
+        <button type="button" id="save-token" class="primary">Сохранить токен</button>
+        <p class="hint">Ссылка из QR на компьютере подставляет токен сама. Управление ПК с телефона выключено, пока его не включат в окне Джарвиса.</p>
+        <h2>Напоминания</h2>
+        <form id="reminder-form" class="stack">
+          <input id="reminder-text" type="text" placeholder="О чём напомнить">
+          <input id="reminder-minutes" type="number" min="1" step="1" value="15" inputmode="numeric">
+          <button type="submit">Поставить</button>
+        </form>
+        <ul id="reminders" class="list"></ul>
+      </div>
+    </section>
+  </main>
+
+  <nav class="tabbar" role="tablist">
+    <button type="button" class="tab active" data-tab="chat">Диалог</button>
+    <button type="button" class="tab" data-tab="proc">Закупки</button>
+    <button type="button" class="tab" data-tab="tender">Заявка</button>
+    <button type="button" class="tab" data-tab="analyst">Аналитика</button>
+    <button type="button" class="tab" data-tab="settings">Настройки</button>
+  </nav>
+  <script src="/app.js"></script>
+</body>
+</html>
