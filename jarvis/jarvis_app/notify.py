@@ -7,8 +7,8 @@ Telegram: бот отвечает только одному чату — том�
 
 from __future__ import annotations
 
-import random
-import re
+import hmac
+import secrets
 import smtplib
 import ssl
 import threading
@@ -33,33 +33,34 @@ SMTP_PRESETS = {
     "gmail": ("smtp.gmail.com", 465),
 }
 
-# Действия, которые нельзя выполнять удалённо из Telegram
-REMOTE_BLOCKED_TOOLS = {"power"}
+# Управление этим компьютером с телефона и из Telegram выключено, пока пользователь явно не разрешит.
+PC_REMOTE_TOOLS = frozenset({
+    "power", "lock_screen", "open_app", "set_volume", "media_control", "open_url", "web_search",
+})
+REMOTE_BLOCKED_TOOLS = set(PC_REMOTE_TOOLS)
+PAIR_TTL_SEC = 30 * 60
+PAIR_MAX_FAILS = 5
+PAIR_LOCK_SEC = 15 * 60
+PAIR_MIN_LEN = 20
+
+
+def remote_blocked_tools(config: Config | None) -> set[str]:
+    remote = (config.get("remote") or {}) if config is not None else {}
+    if remote.get("allow_pc_control"):
+        return set()
+    return set(PC_REMOTE_TOOLS)
 
 
 def get_secret(name: str) -> str:
-    try:
-        import keyring
+    from .secrets import get_secret as read
 
-        return keyring.get_password(KEYRING_SERVICE, name) or ""
-    except Exception:
-        return ""
+    return read(name)
 
 
 def set_secret(name: str, value: str) -> bool:
-    try:
-        import keyring
+    from .secrets import set_secret as write
 
-        if value:
-            keyring.set_password(KEYRING_SERVICE, name, value)
-        else:
-            try:
-                keyring.delete_password(KEYRING_SERVICE, name)
-            except Exception:
-                pass
-        return True
-    except Exception:
-        return False
+    return write(name, value)
 
 
 def split_message(text: str, limit: int = TG_LIMIT) -> list[str]:
@@ -112,9 +113,47 @@ class TelegramBot:
     def pair_code(self, value: str) -> None:
         self._config.update({"telegram": {"pair_code": value}})
 
+    def _telegram_settings(self) -> dict[str, Any]:
+        return self._config.get("telegram", {}) or {}
+
+    def _token_alive(self) -> bool:
+        tg = self._telegram_settings()
+        token = str(tg.get("pair_code") or "")
+        try:
+            expires = float(tg.get("pair_expires") or 0)
+        except (TypeError, ValueError):
+            expires = 0
+        if len(token) < PAIR_MIN_LEN:
+            return False
+        return bool(expires) and time.time() <= expires
+
+    def issue_pair_token(self) -> str:
+        """Новый криптостойкий код. Короткий J-1234 больше не выпускается."""
+        token = secrets.token_urlsafe(24)
+        self._config.update({
+            "telegram": {
+                "pair_code": token,
+                "pair_expires": time.time() + PAIR_TTL_SEC,
+                "pair_fails": 0,
+                "pair_locked_until": 0,
+            }
+        })
+        return token
+
+    def _pair_locked(self) -> bool:
+        try:
+            until = float(self._telegram_settings().get("pair_locked_until") or 0)
+        except (TypeError, ValueError):
+            return False
+        return time.time() < until
+
     @staticmethod
-    def _norm_code(code: str) -> str:
-        return re.sub(r"[^0-9A-Z]", "", (code or "").upper())
+    def _codes_match(presented: str, expected: str) -> bool:
+        presented = (presented or "").strip()
+        expected = (expected or "").strip()
+        if len(expected) < PAIR_MIN_LEN or len(presented) != len(expected):
+            return False
+        return hmac.compare_digest(presented, expected)
 
     # ---------- API ----------
     def _call(self, method: str, token: str | None = None, http_timeout: float = 20, **params) -> Any:
@@ -179,9 +218,9 @@ class TelegramBot:
             if token and not set_secret(TELEGRAM_KEY, token):
                 raise TelegramError("Не удалось сохранить токен в диспетчере учётных данных Windows.")
             self.bot_name = str(me.get("username", "")) if isinstance(me, dict) else ""
-        # Код из настроек переживает перезапуск: генерируем новый, только если его нет и чат не привязан.
-        if not self.pair_code and self.chat_id() is None:
-            self.pair_code = f"J-{random.SystemRandom().randint(1000, 9999)}"
+        # Код из настроек переживает перезапуск, пока не истёк. Короткий старый код заменяем.
+        if self.chat_id() is None and (not self._token_alive() or self._pair_locked()):
+            self.issue_pair_token()
         self._config.update({"telegram": {"enabled": True, "bot_name": self.bot_name or self._config.get("telegram", {}).get("bot_name", "")}})
         self.start()
         return {"bot": self.bot_name, "code": self.pair_code}
@@ -200,7 +239,8 @@ class TelegramBot:
             "paired": bool(tg.get("chat_id")),
             "bot": bot,
             "code": code,
-            "link": f"https://t.me/{bot}?start={self._norm_code(code)}" if bot and code else "",
+            "link": f"https://t.me/{bot}?start={code}" if bot and code else "",
+            "expires": (tg.get("pair_expires") or 0) if code else 0,
             "running": self._thread is not None and self._thread.is_alive(),
             "last_ok": time.strftime("%H:%M:%S", time.localtime(self.last_ok)) if self.last_ok else "",
             "last_error": self.last_error,
@@ -288,6 +328,92 @@ class TelegramBot:
                     self.send(f"Не получилось выполнить команду: {exc.__class__.__name__}. Подробности в окне Джарвиса.", chat_id)
         return offset
 
+    def _reject_pair(self, chat_id: int) -> None:
+        tg = self._telegram_settings()
+        try:
+            fails = int(tg.get("pair_fails") or 0) + 1
+        except (TypeError, ValueError):
+            fails = 1
+        update: dict[str, Any] = {"pair_fails": fails}
+        if fails >= PAIR_MAX_FAILS:
+            update.update({
+                "pair_locked_until": time.time() + PAIR_LOCK_SEC,
+                "pair_code": "",
+                "pair_expires": 0,
+                "pair_fails": 0,
+            })
+            hint = "Слишком много неверных кодов. Подождите 15 минут и запросите новый код в окне Джарвиса."
+        elif self._pair_locked():
+            hint = "Привязка временно закрыта. Подождите и запросите новый код в окне Джарвиса."
+        else:
+            hint = "Код не подошёл или устарел. Возьмите новый в Джарвисе: Настройки → Telegram."
+        self._config.update({"telegram": update})
+        self._call("sendMessage", chat_id=chat_id, text=hint)
+
+    def _download_file(self, file_id: str) -> bytes:
+        info = self._call("getFile", file_id=file_id) or {}
+        path = str(info.get("file_path") or "") if isinstance(info, dict) else ""
+        if not path or ".." in path or path.startswith(("/", "\\")):
+            raise TelegramError("Telegram не отдал файл голосового сообщения.")
+        token = get_secret(TELEGRAM_KEY)
+        url = f"https://api.telegram.org/file/bot{token}/{path}"
+        try:
+            response = self._http.get(url, timeout=30)
+        except Exception as exc:
+            raise TelegramError(f"Не удалось скачать голосовое ({exc.__class__.__name__}).") from exc
+        if getattr(response, "status_code", 0) != 200 or not getattr(response, "content", b""):
+            raise TelegramError("Telegram не отдал файл голосового сообщения.")
+        data = bytes(response.content)
+        if len(data) > 8 * 1024 * 1024:
+            raise TelegramError("Голосовое больше 8 МБ.")
+        return data
+
+    def _transcribe_voice(self, voice: dict[str, Any]) -> str:
+        file_id = str(voice.get("file_id") or "")
+        if not file_id:
+            raise TelegramError("В голосовом сообщении нет файла.")
+        from .voice import VoiceError, transcribe_audio
+
+        try:
+            return transcribe_audio(self._download_file(file_id), suffix=".ogg")
+        except VoiceError as exc:
+            raise TelegramError(str(exc)) from exc
+
+    def send_voice(self, audio: bytes, chat_id: int, caption: str = "") -> bool:
+        token = get_secret(TELEGRAM_KEY)
+        if not token or not audio or not chat_id:
+            return False
+        try:
+            response = self._http.post(
+                TG_API.format(token=token, method="sendVoice"),
+                data={"chat_id": chat_id, "caption": (caption or "")[:1000]},
+                files={"voice": ("jarvis.mp3", audio, "audio/mpeg")},
+                timeout=40,
+            )
+        except Exception as exc:
+            self._on_event("error", {"text": f"Telegram: не отправил голос ({exc.__class__.__name__})."})
+            return False
+        try:
+            data = response.json()
+        except ValueError:
+            return False
+        return bool(isinstance(data, dict) and data.get("ok"))
+
+    def _reply_voice(self, chat_id: int, text: str) -> None:
+        spoken = " ".join((text or "").split())
+        if not spoken:
+            return
+        try:
+            from .voice import synthesize_mp3_blocking
+
+            audio = synthesize_mp3_blocking(spoken[:3000])
+        except Exception as exc:
+            self._on_event("error", {"text": f"Озвучка для Telegram недоступна ({exc.__class__.__name__})."})
+            return
+        if not audio:
+            return
+        self.send_voice(audio, chat_id)
+
     def handle_update(self, update: dict[str, Any]) -> None:
         message = update.get("message") or {}
         if not isinstance(message, dict):
@@ -295,39 +421,59 @@ class TelegramBot:
         if isinstance(message.get("date"), (int, float)) and message["date"] < self.started_at - 120:
             return  # старые сообщения, накопившиеся пока Джарвис был выключен, не обрабатываем
         text = str(message.get("text") or "").strip()
+        voice = message.get("voice") if isinstance(message.get("voice"), dict) else None
         chat = message.get("chat") or {}
         chat_id = chat.get("id")
-        if not text or chat_id is None or chat.get("type") != "private":
+        if chat_id is None or chat.get("type") != "private" or not (text or voice):
             return
         paired = self.chat_id()
         command = text.split(maxsplit=1)[0].split("@", 1)[0].lower() if text.startswith("/") else ""
         if command == "/start":
-            code = text.split(maxsplit=1)[1].strip().upper() if " " in text else ""
+            code = text.split(maxsplit=1)[1].strip() if " " in text else ""
             if paired == chat_id:
                 self.send("Я на связи, сэр. Пишите команды или вопросы.", chat_id)
-            elif self.pair_code and self._norm_code(code) == self._norm_code(self.pair_code):
-                self._config.update({"telegram": {"chat_id": chat_id}})
-                self.pair_code = ""
+            elif self._pair_locked():
+                self._call("sendMessage", chat_id=chat_id, text="Привязка временно закрыта после нескольких неверных кодов. Подождите 15 минут.")
+            elif not code:
+                self._call(
+                    "sendMessage",
+                    chat_id=chat_id,
+                    text="Этот бот приватный. Отправьте /start и код из окна Джарвиса или нажмите «Открыть бота и привязать».",
+                )
+            elif self._codes_match(code, self.pair_code) and self._token_alive():
+                self._config.update({"telegram": {"chat_id": chat_id, "pair_code": "", "pair_expires": 0, "pair_fails": 0}})
                 name = (message.get("from") or {}).get("first_name", "")
                 self.send(
                     "Привязка выполнена. Теперь я отвечаю только вам.\n"
                     "Команды: /zakupki — свежие закупки, /analytics — аналитика, /help — помощь. "
-                    "Или просто пишите, как в окне Джарвиса.",
+                    "Можно прислать голосовое. Управление компьютером с телефона выключено.",
                     chat_id,
                 )
                 self._on_event("telegram_status", {"text": f"Telegram привязан: {name}", "error": False, "paired": True})
             else:
-                hint = "Этот бот приватный. Отправьте /start и код привязки из окна Джарвиса (Настройки → Telegram)."
-                if not code:
-                    hint += " Проще всего нажать в Джарвисе кнопку «Открыть бота и привязать»."
-                self._call("sendMessage", chat_id=chat_id, text=hint)
+                self._reject_pair(int(chat_id))
             return
         if paired != chat_id:
             return  # чужие сообщения игнорируем молча
+        from_voice = False
+        if not text and voice:
+            try:
+                text = self._transcribe_voice(voice).strip()
+            except TelegramError as exc:
+                self.send(str(exc), chat_id)
+                return
+            if not text:
+                self.send("Не разобрал голосовое. Напишите текстом.", chat_id)
+                return
+            from_voice = True
+            self._on_event("user", {"text": text, "source": "telegram-voice"})
+        if text.startswith("/"):
+            command = text.split(maxsplit=1)[0].split("@", 1)[0].lower()
         if command == "/help":
             self.send(
-                "Я понимаю обычные фразы: «найди закупки проектор», «какая погода», «напомни через 10 минут…».\n"
-                "/zakupki — поиск закупок по вашим тегам\n/analytics — последние отчёты аналитики",
+                "Я понимаю обычные фразы и голосовые: «найди закупки проектор», «какая погода», «напомни через 10 минут…».\n"
+                "/zakupki — поиск закупок по вашим тегам\n/analytics — последние отчёты аналитики\n"
+                "Выключать компьютер и открывать программы из Telegram нельзя.",
                 chat_id,
             )
             return
@@ -339,6 +485,8 @@ class TelegramBot:
             text = command  # «/zakupki@my_bot» из меню команд — то же самое
         reply = self._on_message(text)
         self.send(str(reply or "Готово."), chat_id)
+        if from_voice:
+            self._reply_voice(chat_id, str(reply or ""))
 
 
 class Mailer:

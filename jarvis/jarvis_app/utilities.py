@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import threading
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Callable
 
 import requests
@@ -119,10 +121,14 @@ class Reminder:
 
 
 class ReminderManager:
-    def __init__(self, on_fire: Callable[[str], None]) -> None:
+    """Напоминания живут в памяти и в JSON, чтобы пережить перезапуск окна."""
+
+    def __init__(self, on_fire: Callable[[str], None], path: Path | None = None) -> None:
         self._on_fire = on_fire
+        self._path = path
         self._items: dict[str, Reminder] = {}
         self._lock = threading.Lock()
+        self._load()
 
     def add(self, text: str, minutes: float) -> str:
         try:
@@ -131,20 +137,66 @@ class ReminderManager:
             raise ValueError("Через сколько минут напомнить? Назовите число.") from exc
         if not (0 < minutes <= 60 * 24 * 7):  # заодно отсекает NaN
             raise ValueError("Напоминание можно поставить от 1 секунды до 7 дней.")
-        text = str(text or "")
-        rid = uuid.uuid4().hex[:8]
-        timer = threading.Timer(minutes * 60, self._fire, args=(rid,))
-        timer.daemon = True
+        raw = str(text or "").strip()
         due = datetime.now() + timedelta(minutes=minutes)
-        with self._lock:
-            self._items[rid] = Reminder(rid, text.strip() or "Время вышло", due, timer)
-        timer.start()
+        self._schedule(uuid.uuid4().hex[:8], raw or "Время вышло", due)
         when = f"в {due:%H:%M}" if due.date() == datetime.now().date() else f"{due:%d.%m} в {due:%H:%M}"
-        return f"Напомню {when}: {text.strip() or 'время вышло'}."
+        return f"Напомню {when}: {raw or 'время вышло'}."
+
+    def _schedule(self, rid: str, text: str, due: datetime) -> None:
+        delay = max((due - datetime.now()).total_seconds(), 0.2)
+        timer = threading.Timer(delay, self._fire, args=(rid,))
+        timer.daemon = True
+        with self._lock:
+            self._items[rid] = Reminder(rid, text, due, timer)
+            self._save_locked()
+        timer.start()
+
+    def _load(self) -> None:
+        if self._path is None or not self._path.exists():
+            return
+        try:
+            raw = json.loads(self._path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, TypeError):
+            return
+        if not isinstance(raw, list):
+            return
+        now = datetime.now()
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            rid = str(item.get("id") or "").strip() or uuid.uuid4().hex[:8]
+            text = str(item.get("text") or "").strip() or "Время вышло"
+            try:
+                due = datetime.fromisoformat(str(item.get("due") or ""))
+            except ValueError:
+                continue
+            if (now - due).total_seconds() > 60 * 60 * 24 * 7:
+                continue  # просрочено больше чем на неделю — не будим пачкой
+            self._schedule(rid, text, due)
+
+    def _save_locked(self) -> None:
+        if self._path is None:
+            return
+        payload = [
+            {"id": item.id, "text": item.text, "due": item.due.isoformat(timespec="seconds")}
+            for item in self._items.values()
+        ]
+        tmp = self._path.with_suffix(".tmp")
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(self._path)
+        except OSError:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def _fire(self, rid: str) -> None:
         with self._lock:
             item = self._items.pop(rid, None)
+            self._save_locked()
         if item is not None:
             try:
                 self._on_fire(item.text)
@@ -156,14 +208,31 @@ class ReminderManager:
     def list(self) -> list[dict[str, str]]:
         with self._lock:
             return [
-                {"id": r.id, "text": r.text, "due": f"{r.due:%H:%M}"}
+                {"id": r.id, "text": r.text, "due": f"{r.due:%H:%M}", "due_at": r.due.isoformat(timespec="seconds")}
                 for r in sorted(self._items.values(), key=lambda r: r.due)
             ]
+
+    def cancel(self, rid: str) -> bool:
+        with self._lock:
+            item = self._items.pop(str(rid or ""), None)
+            if item is None:
+                return False
+            self._save_locked()
+        item.timer.cancel()
+        return True
 
     def cancel_all(self) -> int:
         with self._lock:
             items = list(self._items.values())
             self._items.clear()
+            self._save_locked()
         for item in items:
             item.timer.cancel()
         return len(items)
+
+    def stop(self) -> None:
+        """Останавливает таймеры при выходе, не стирая сохранённые напоминания."""
+        with self._lock:
+            items = list(self._items.values())
+        for item in items:
+            item.timer.cancel()

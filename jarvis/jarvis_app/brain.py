@@ -6,9 +6,9 @@ import threading
 import traceback
 from typing import Any, Callable
 
+from .cloud_llm import GIGACHAT_KEY, CloudError, GigaChat, OpenAICompatChat
 from .config import Config, app_data_dir, get_api_key
 from .local_commands import parse_command
-from .cloud_llm import GIGACHAT_KEY, CloudError, GigaChat, OpenAICompatChat
 from .notify import get_secret
 from .ollama_brain import OllamaChat, OllamaError
 from .procurement import analyze, format_money

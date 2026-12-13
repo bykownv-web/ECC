@@ -24,7 +24,12 @@ from pathlib import Path
 from jarvis_app import __version__, tender_ai, tender_docs
 from jarvis_app.config import Config, documents_dir
 from jarvis_app.procurement import ProcurementClient, SearchParams, is_actual
-from jarvis_app.relevance import DEFAULT_MINUS_WORDS, minus_hit, parse_minus_words, tag_matches
+from jarvis_app.relevance import (
+    DEFAULT_MINUS_WORDS,
+    minus_hit,
+    parse_minus_words,
+    tag_matches,
+)
 
 
 def one_line(text: object, limit: int = 400) -> str:

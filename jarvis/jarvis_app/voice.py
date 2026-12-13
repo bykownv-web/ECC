@@ -14,6 +14,7 @@ import ctypes
 import os
 import platform
 import re
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -325,6 +326,91 @@ class Listener:
         if self._background_stop is not None:
             self._background_stop.set()
             self._background_stop = None
+
+
+_AUDIO_SUFFIXES = {".wav", ".ogg", ".oga", ".opus", ".webm", ".m4a", ".mp4", ".mp3", ".aac", ".flac"}
+_MAX_AUDIO_BYTES = 8 * 1024 * 1024
+
+
+def transcribe_audio(data: bytes, suffix: str = ".wav") -> str:
+    """Распознаёт запись с телефона. WAV читается напрямую, остальные форматы — через ffmpeg, если он есть."""
+    if not data:
+        raise VoiceError("Пустая запись.")
+    if len(data) > _MAX_AUDIO_BYTES:
+        raise VoiceError("Запись больше 8 МБ.")
+    try:
+        import speech_recognition as sr
+    except ImportError as exc:
+        raise VoiceError("Не установлен пакет SpeechRecognition.") from exc
+    suffix = suffix if suffix in _AUDIO_SUFFIXES else ""
+    if not suffix:
+        suffix = ".wav" if data[:4] == b"RIFF" else ".webm"
+    directory = Path(tempfile.mkdtemp(prefix="jarvis_stt_"))
+    src = directory / f"in{suffix}"
+    try:
+        src.write_bytes(data)
+        wav = _to_wav(src)
+        recognizer = sr.Recognizer()
+        with sr.AudioFile(str(wav)) as source:
+            audio = recognizer.record(source)
+        try:
+            return recognizer.recognize_google(audio, language="ru-RU")
+        except sr.UnknownValueError:
+            return ""
+        except sr.RequestError as exc:
+            raise VoiceError("Сервис распознавания речи недоступен. Проверьте интернет.") from exc
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
+
+
+def _to_wav(src: Path) -> Path:
+    if src.suffix.lower() == ".wav":
+        return src
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise VoiceError(
+            "Этот формат записи умеет читать ffmpeg, а его на компьютере нет. "
+            "Напишите текстом или установите ffmpeg."
+        )
+    wav = src.with_suffix(".wav")
+    try:
+        subprocess.run(
+            [ffmpeg, "-y", "-i", str(src), "-ar", "16000", "-ac", "1", str(wav)],
+            check=True, capture_output=True, timeout=40,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise VoiceError(f"Не удалось прочитать запись ({exc.__class__.__name__}).") from exc
+    if not wav.exists() or wav.stat().st_size == 0:
+        raise VoiceError("Не удалось прочитать запись.")
+    return wav
+
+
+async def synthesize_mp3(text: str, voice: str = "ru-RU-DmitryNeural") -> bytes:
+    """Нейросетевой голос edge-tts в MP3. Работает и без Windows — файл уходит в браузер или Telegram."""
+    text = " ".join((text or "").split())[:3000]
+    if not text:
+        raise TTSError("Нечего озвучивать.")
+    if voice not in VOICES or voice in ("sapi", "elevenlabs"):
+        voice = "ru-RU-DmitryNeural"
+    try:
+        import edge_tts
+    except ImportError as exc:
+        raise TTSError("Не установлен пакет edge-tts.") from exc
+    buf = bytearray()
+    try:
+        async for chunk in edge_tts.Communicate(text, voice, rate="+0%", pitch="-8Hz").stream():
+            if chunk.get("type") == "audio":
+                buf.extend(chunk.get("data") or b"")
+    except Exception as exc:
+        raise TTSError(f"Голос недоступен ({exc.__class__.__name__}).") from exc
+    if not buf:
+        raise TTSError("Голос не вернул звук.")
+    return bytes(buf)
+
+
+def synthesize_mp3_blocking(text: str, voice: str = "ru-RU-DmitryNeural") -> bytes:
+    """Синхронная обёртка для потока Telegram. Из asyncio вызывайте synthesize_mp3 напрямую."""
+    return asyncio.run(synthesize_mp3(text, voice))
 
 
 def extract_after_wake_word(text: str, wake_word: str) -> str | None:

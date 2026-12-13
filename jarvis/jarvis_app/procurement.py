@@ -598,24 +598,68 @@ def export_to_excel(purchases: list[Purchase], path: Path) -> Path:
 
 
 class SeenStore:
-    """Помнит номера уже показанных закупок, чтобы мониторинг сообщал только о новых."""
+    """Помнит номера уже показанных закупок, чтобы мониторинг сообщал только о новых.
 
-    def __init__(self, path: Path) -> None:
+    На диске лежит объект {номер: отметка времени}. При переполнении удаляются самые старые,
+    а не случайная половина множества. Старый формат (список номеров) читается тоже.
+    """
+
+    def __init__(self, path: Path, limit: int = 10000) -> None:
         self._path = path
+        self._limit = max(1, int(limit))
         self._lock = threading.Lock()
+        self._seen: dict[str, float] = {}
+        self._load()
+
+    def _load(self) -> None:
         try:
-            self._seen: set[str] = set(json.loads(path.read_text(encoding="utf-8")))
+            raw = json.loads(self._path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError, TypeError):
-            self._seen = set()
+            return
+        if isinstance(raw, dict):
+            for key, stamp in raw.items():
+                number = str(key or "").strip()
+                try:
+                    seen_at = float(stamp)
+                except (TypeError, ValueError):
+                    continue
+                if number:
+                    self._seen[number] = seen_at
+        elif isinstance(raw, list):
+            # Раньше файл был списком номеров без времени. Порядок в файле сохраняем как очередь.
+            for index, number in enumerate(raw):
+                number = str(number or "").strip()
+                if number:
+                    self._seen[number] = float(index + 1)
+
+    def _trim_locked(self) -> None:
+        extra = len(self._seen) - self._limit
+        if extra <= 0:
+            return
+        oldest = sorted(self._seen, key=lambda number: (self._seen[number], number))[:extra]
+        for number in oldest:
+            del self._seen[number]
+
+    def _write_locked(self) -> None:
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self._path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self._seen, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(self._path)
 
     def filter_new(self, purchases: list[Purchase]) -> list[Purchase]:
         with self._lock:
-            new = [p for p in purchases if p.number not in self._seen]
-            self._seen.update(p.number for p in purchases)
-            if len(self._seen) > 20000:
-                self._seen = set(list(self._seen)[-10000:])
-            self._path.write_text(json.dumps(sorted(self._seen)), encoding="utf-8")
-        return new
+            now = time.time()
+            fresh: list[Purchase] = []
+            for index, item in enumerate(purchases):
+                if item.number in self._seen:
+                    continue
+                # Доли секунды сохраняют порядок внутри одного прохода, даже если time.time() одинаковый.
+                self._seen[item.number] = now + index / 1_000_000
+                fresh.append(item)
+            self._trim_locked()
+            kept = [item for item in fresh if item.number in self._seen]
+            self._write_locked()
+        return kept
 
     def is_empty(self) -> bool:
         with self._lock:

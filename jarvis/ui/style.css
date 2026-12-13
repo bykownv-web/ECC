@@ -156,6 +156,7 @@ body::after {
   text-shadow: 0 0 18px rgba(var(--accent-rgb), 0.65);
 }
 .brand-sub { font-size: 10px; letter-spacing: 3px; color: var(--muted); text-transform: uppercase; margin-top: 3px; }
+.mobile-qr { width: 180px; height: 180px; background: #fff; border-radius: 8px; }
 
 .ticker {
   display: flex;

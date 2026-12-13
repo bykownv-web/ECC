@@ -57,6 +57,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "top_n": 3,
     },
     "shortcut_created": False,
+    # Телефон и Telegram по умолчанию не управляют этим компьютером.
+    "remote": {"allow_pc_control": False},
+    # Мобильный API для iPhone. 127.0.0.1 — только этот компьютер; 0.0.0.0 — ещё и Wi-Fi / Tailscale.
+    "mobile": {"enabled": True, "host": "127.0.0.1", "port": 8765},
     "procurement": {
         "tags": [
             "проектор",
@@ -161,57 +165,31 @@ class Config:
 
 
 def get_api_key() -> str:
-    try:
-        import keyring
+    from .secrets import get_secret
 
-        stored = keyring.get_password(KEYRING_SERVICE, KEYRING_USER)
-        if stored:
-            return stored
-    except Exception:  # keyring может отсутствовать или не иметь бэкенда
-        pass
+    stored = get_secret(KEYRING_USER)
+    if stored:
+        return stored
     return os.environ.get("ANTHROPIC_API_KEY", "")
 
 
 def set_api_key(value: str) -> bool:
-    """Сохраняет ключ в диспетчере учётных данных Windows. Возвращает успех."""
-    try:
-        import keyring
+    """Сохраняет ключ в диспетчере учётных данных или в файле-запаснике."""
+    from .secrets import set_secret
 
-        if value:
-            keyring.set_password(KEYRING_SERVICE, KEYRING_USER, value)
-        else:
-            try:
-                keyring.delete_password(KEYRING_SERVICE, KEYRING_USER)
-            except Exception:
-                pass
-        return True
-    except Exception:
-        return False
+    return set_secret(KEYRING_USER, value)
 
 
 def get_elevenlabs_key() -> str:
-    try:
-        import keyring
+    from .secrets import get_secret
 
-        stored = keyring.get_password(KEYRING_SERVICE, KEYRING_ELEVEN)
-        if stored:
-            return stored
-    except Exception:
-        pass
+    stored = get_secret(KEYRING_ELEVEN)
+    if stored:
+        return stored
     return os.environ.get("ELEVENLABS_API_KEY", "")
 
 
 def set_elevenlabs_key(value: str) -> bool:
-    try:
-        import keyring
+    from .secrets import set_secret
 
-        if value:
-            keyring.set_password(KEYRING_SERVICE, KEYRING_ELEVEN, value)
-        else:
-            try:
-                keyring.delete_password(KEYRING_SERVICE, KEYRING_ELEVEN)
-            except Exception:
-                pass
-        return True
-    except Exception:
-        return False
+    return set_secret(KEYRING_ELEVEN, value)

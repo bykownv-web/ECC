@@ -12,7 +12,6 @@ from typing import Any, Callable
 
 from . import pc_control, utilities
 from .config import Config, app_data_dir, documents_dir
-from .relevance import DEFAULT_MINUS_WORDS, parse_minus_words
 from .procurement import (
     ProcurementClient,
     ProcurementError,
@@ -23,6 +22,7 @@ from .procurement import (
     summary_text,
     timestamp,
 )
+from .relevance import DEFAULT_MINUS_WORDS, parse_minus_words
 
 
 class ToolError(Exception):
@@ -212,13 +212,15 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
 class ToolBox:
     def __init__(self, config: Config, emit: EventSink) -> None:
         self._config = config
+        self.config = config
         self._emit = emit
         self._results: list[Purchase] = []
         self._results_lock = threading.Lock()
-        self.reminders = utilities.ReminderManager(self._on_reminder)
+        self.reminders = utilities.ReminderManager(self._on_reminder, app_data_dir() / "reminders.json")
         self.tender_runner: Callable[..., str] | None = None  # задаёт окно приложения
         self.on_reminder: Callable[[str], None] | None = None  # озвучка и Telegram — задаёт окно приложения
         self.seen = SeenStore(app_data_dir() / "seen_purchases.json")
+        self._search_lock = threading.RLock()  # чат, мониторинг и телефон не смешивают одну выдачу
 
     # ---------- закупки ----------
     def procurement_client(self) -> ProcurementClient:
@@ -238,6 +240,10 @@ class ToolBox:
         tags = [str(t).strip() for t in tags if t is not None and str(t).strip()]
         if not tags:
             raise ProcurementError("Не заданы ключевые слова для поиска.")
+        with self._search_lock:
+            return self._run_procurement_search(settings, tags)
+
+    def _run_procurement_search(self, settings: dict[str, Any], tags: list[str]) -> tuple[list[Purchase], list[str]]:
         fz44 = to_bool(settings.get("fz44"), True)
         fz223 = to_bool(settings.get("fz223"), True)
         if not fz44 and not fz223:

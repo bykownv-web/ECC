@@ -1,6 +1,12 @@
 import pytest
 
-from jarvis_app.relevance import DEFAULT_MINUS_WORDS, minus_hit, parse_minus_words, stem, tag_matches
+from jarvis_app.relevance import (
+    DEFAULT_MINUS_WORDS,
+    minus_hit,
+    parse_minus_words,
+    stem,
+    tag_matches,
+)
 
 
 @pytest.mark.parametrize(

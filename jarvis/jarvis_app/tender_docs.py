@@ -12,7 +12,13 @@ from urllib.parse import unquote, urljoin, urlparse
 
 from bs4 import BeautifulSoup
 
-from .procurement import BASE_URL, ProcurementClient, ProcurementError, blocked_message, blocked_reason
+from .procurement import (
+    BASE_URL,
+    ProcurementClient,
+    ProcurementError,
+    blocked_message,
+    blocked_reason,
+)
 
 SUPPORTED = {".docx", ".doc", ".pdf", ".xlsx", ".xls", ".xlsm", ".txt", ".csv", ".rtf", ".zip"}
 SIGNATURES = {".sig", ".p7s", ".sgn", ".p7m", ".sign"}

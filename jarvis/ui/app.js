@@ -1025,6 +1025,9 @@
     setSelect('oa-preset', cfg.openai_preset, 'hermes_openrouter');
     $('oa-url').value = str(cfg.openai_base_url);
     $('oa-model').value = str(cfg.openai_model);
+    $('oa-model').placeholder = cfg.openai_preset === 'yandex'
+      ? 'gpt://идентификатор_каталога/yandexgpt/latest'
+      : 'Модель';
     fillPresetIfEmpty();
     setSelect('gc-model', cfg.gigachat_model, 'GigaChat-2', true);
     setSelect('gc-scope', cfg.gigachat_scope, 'GIGACHAT_API_PERS');
@@ -1046,6 +1049,13 @@
     [['co-name', 'name'], ['co-inn', 'inn'], ['co-kpp', 'kpp'], ['co-ogrn', 'ogrn'], ['co-address', 'address'],
       ['co-director', 'director'], ['co-director-position', 'director_position'], ['co-phone', 'phone'], ['co-email', 'email']]
       .forEach(([id, key]) => ($(id).value = str(co[key])));
+    const mobile = obj(cfg.mobile);
+    if ($('mobile-enabled')) {
+      $('mobile-enabled').checked = mobile.enabled !== false;
+      setSelect('mobile-host', mobile.host, '127.0.0.1');
+      $('mobile-port').value = mobile.port || 8765;
+      $('allow-pc').checked = !!(obj(cfg.remote).allow_pc_control);
+    }
     const p = obj(cfg.procurement);
     $('pages').value = p.pages_per_tag || 1;
     $('interval').value = p.monitor_interval_min || 30;
@@ -1055,7 +1065,7 @@
   const OA_PRESETS = {
     hermes_openrouter: ['https://openrouter.ai/api/v1', 'nousresearch/hermes-4-70b'],
     hermes_nous: ['https://inference-api.nousresearch.com/v1', 'Hermes-4-70B'],
-    yandex: ['https://llm.api.cloud.yandex.net/v1', 'gpt://<ID_каталога>/yandexgpt/latest'],
+    yandex: ['https://llm.api.cloud.yandex.net/v1', ''],
     deepseek: ['https://api.deepseek.com/v1', 'deepseek-chat'],
     openrouter: ['https://openrouter.ai/api/v1', 'deepseek/deepseek-chat-v3-0324:free'],
     groq: ['https://api.groq.com/openai/v1', 'llama-3.3-70b-versatile'],
@@ -1073,6 +1083,9 @@
       $('oa-url').value = pr[0];
       $('oa-model').value = pr[1];
     }
+    $('oa-model').placeholder = $('oa-preset').value === 'yandex'
+      ? 'gpt://идентификатор_каталога/yandexgpt/latest'
+      : 'Модель';
   });
 
   function aiSettings() {
@@ -1176,6 +1189,25 @@
     $('gc-status').textContent = st.has_gigachat_key ? 'Ключ GigaChat сохранён.' : 'Ключ GigaChat не задан.';
     $('oa-status').textContent = st.has_openai_key ? 'Ключ сервиса сохранён.' : 'Ключ не задан (для LM Studio не нужен).';
     $('key-status').textContent = st.has_key ? 'Ключ сохранён.' : 'Ключ не задан — работают только простые команды.';
+    if ($('app-version') && st.version) $('app-version').textContent = 'v' + str(st.version);
+    if (st.warning) toast(str(st.warning));
+    renderMobile();
+  }
+
+  async function renderMobile() {
+    if (!$('mobile-status') || !api()) return;
+    const info = await callQuiet('mobile_setup');
+    if (!info) return;
+    const on = info.enabled && info.running;
+    $('mobile-status').textContent = info.ok === false ? str(info.text)
+      : (on ? 'Сервер запущен. ' : 'Сервер выключен. ') + (info.urls || []).join(' ');
+    $('mobile-link').textContent = info.setup_url ? 'Ссылка для Safari: ' + info.setup_url : '';
+    if (info.qr_png) {
+      $('mobile-qr').src = info.qr_png;
+      $('mobile-qr').hidden = false;
+    } else {
+      $('mobile-qr').hidden = true;
+    }
   }
 
   // Полное заполнение формы настроек из конфигурации (запуск и «Сохранить настройки»).
@@ -1241,7 +1273,14 @@
           monitor_interval_min: Math.max(10, Math.min(1440, numOr($('interval').value, 30))),
           ca_bundle: $('ca-bundle').value.trim(),
         },
+        mobile: {
+          enabled: $('mobile-enabled').checked,
+          host: $('mobile-host').value,
+          port: numOr($('mobile-port').value, 8765),
+        },
+        remote: { allow_pc_control: $('allow-pc').checked },
       });
+      if (st && st.warning) toast(str(st.warning));
       if (!st) {
         $('settings-status').textContent = 'Не сохранено.';
         return;

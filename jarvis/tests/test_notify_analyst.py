@@ -44,11 +44,11 @@ def test_telegram_pairing_and_privacy(tmp_path, secrets):
     bot = notify.TelegramBot(config, lambda t: asked.append(t) or "ответ", lambda e, p: None, session=http)
     bot.start = lambda: None  # без фонового потока в тесте
     info = bot.connect("123:ABC")
-    assert info["bot"] == "test_bot" and info["code"].startswith("J-")
+    assert info["bot"] == "test_bot" and len(info["code"]) >= notify.PAIR_MIN_LEN and not info["code"].startswith("J-")
     assert secrets[notify.TELEGRAM_KEY] == "123:ABC"
 
     bot.handle_update(msg(555, "привет"))  # до привязки — игнор
-    bot.handle_update(msg(555, "/start J-0000"))  # неверный код
+    bot.handle_update(msg(555, "/start this-code-is-long-enough-but-wrong"))  # неверный код
     assert config.get("telegram")["chat_id"] is None
     bot.handle_update(msg(777, f"/start {info['code']}"))
     assert config.get("telegram")["chat_id"] == 777
@@ -82,11 +82,17 @@ def test_remote_toolbox_blocks_power():
         def last_results(self):
             return []
 
+    class Allow:
+        def get(self, key, default=None):
+            return {"allow_pc_control": True} if key == "remote" else default
+
     remote = RemoteToolBox(TB())
     assert remote.execute("get_time", {}) == "ok"
     assert remote.last_results() == []
-    with pytest.raises(ToolError):
-        remote.execute("power", {"action": "shutdown"})
+    for name in ("power", "lock_screen", "open_app", "set_volume", "media_control", "open_url", "web_search"):
+        with pytest.raises(ToolError):
+            remote.execute(name, {})
+    assert RemoteToolBox(TB(), Allow()).execute("lock_screen", {}) == "ok"
 
 
 def test_mailer_sends_via_ssl(tmp_path, secrets, monkeypatch):
@@ -212,12 +218,11 @@ def test_pair_code_survives_restart_and_deep_link_format(tmp_path, secrets):
     bot.start = lambda: None
     code = bot.connect("123:ABC")["code"]
     st = bot.status()
-    assert st["link"] == f"https://t.me/test_bot?start={code.replace('-', '')}"
+    assert st["link"] == f"https://t.me/test_bot?start={code}"
     # перезапуск приложения: новый объект бота, тот же конфиг — код прежний
     bot2 = notify.TelegramBot(Config(tmp_path / "c.json"), lambda t: "ok", lambda e, p: None, session=FakeTG())
     assert bot2.pair_code == code
-    # «Старт» по ссылке присылает код без дефиса
-    bot2.handle_update(msg(42, "/start " + code.replace("-", "").lower()))
+    bot2.handle_update(msg(42, "/start " + code))
     assert bot2.chat_id() == 42 and bot2.pair_code == ""
 
 
@@ -246,10 +251,16 @@ class PollingTG(FakeTG):
 
 
 def test_poll_once_receives_start_and_pairs(tmp_path, secrets):
+    import time as _t
+
     config = Config(tmp_path / "c.json")
     secrets[notify.TELEGRAM_KEY] = "123:ABC"
-    config.update({"telegram": {"enabled": True, "bot_name": "test_bot", "pair_code": "J-4965"}})
-    http = PollingTG([dict(msg(7, "/start"), update_id=10), dict(msg(7, "/start J-4965"), update_id=11)])
+    token = "AbcdEf0123456789_-tokenXX"
+    config.update({"telegram": {
+        "enabled": True, "bot_name": "test_bot", "pair_code": token,
+        "pair_expires": _t.time() + 600, "pair_fails": 0,
+    }})
+    http = PollingTG([dict(msg(7, "/start"), update_id=10), dict(msg(7, "/start " + token), update_id=11)])
     bot = notify.TelegramBot(config, lambda t: "ok", lambda e, p: None, session=http)
     offset = bot.poll_once(None)
     assert offset == 12 and bot.chat_id() == 7 and bot.last_ok and bot.last_error == ""

@@ -195,10 +195,13 @@ def test_commands_with_bot_suffix(tmp_path, secrets):
 
 
 def test_pairing_with_persisted_code_via_poll(tmp_path, secrets):
+    import time as _t
+
     secrets[notify.TELEGRAM_KEY] = "123:ABC"
     config = Config(tmp_path / "c.json")
-    config.update({"telegram": {"pair_code": "J-4321"}})
-    http = ScriptedTG([msg(9, "/start J4321", update_id=3)])
+    token = "PersistToken0123456789abcd"
+    config.update({"telegram": {"pair_code": token, "pair_expires": _t.time() + 600, "pair_fails": 0}})
+    http = ScriptedTG([msg(9, "/start " + token, update_id=3)])
     bot = notify.TelegramBot(Config(tmp_path / "c.json"), lambda t: "", lambda e, p: None, session=http)
     assert bot.poll_once(None) == 4 and bot.chat_id() == 9 and bot.pair_code == ""
 

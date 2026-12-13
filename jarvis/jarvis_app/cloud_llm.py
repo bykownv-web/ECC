@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 import uuid
@@ -28,10 +29,27 @@ OPENAI_PRESETS = {
     "hermes_openrouter": ("https://openrouter.ai/api/v1", "nousresearch/hermes-4-70b"),
     "openrouter": ("https://openrouter.ai/api/v1", "deepseek/deepseek-chat-v3-0324:free"),
     "deepseek": ("https://api.deepseek.com/v1", "deepseek-chat"),
-    "yandex": ("https://llm.api.cloud.yandex.net/v1", "gpt://<ID_каталога>/yandexgpt/latest"),
+    "yandex": ("https://llm.api.cloud.yandex.net/v1", ""),
     "groq": ("https://api.groq.com/openai/v1", "llama-3.3-70b-versatile"),
     "lmstudio": ("http://127.0.0.1:1234/v1", "local-model"),
 }
+
+_YANDEX_MODEL = re.compile(r"^gpt://[A-Za-z0-9][A-Za-z0-9_-]{2,}/[A-Za-z0-9][A-Za-z0-9_.:/-]{1,120}$")
+YANDEX_MODEL_HINT = (
+    "Для YandexGPT укажите модель вида gpt://b1gxxxxxxxx/yandexgpt/latest: "
+    "подставьте идентификатор каталога из консоли Yandex Cloud."
+)
+
+
+def yandex_model_error(model: str) -> str:
+    """Пустая строка, если модель годится для YandexGPT. Заглушки вроде <ID_каталога> не принимаются."""
+    text = (model or "").strip()
+    if "<" in text or ">" in text or "ID_каталога" in text or "folder_id" in text.lower():
+        return YANDEX_MODEL_HINT
+    if not _YANDEX_MODEL.match(text):
+        return YANDEX_MODEL_HINT
+    return ""
+
 
 GIGACHAT_OAUTH = "https://ngw.devices.sberbank.ru:9443/api/v2/oauth"
 GIGACHAT_API = "https://gigachat.devices.sberbank.ru/api/v1/chat/completions"
@@ -145,6 +163,10 @@ class OpenAICompatChat(_ToolChatMixin):
     def _post(self, body: dict[str, Any]) -> dict[str, Any]:
         if not self._url or not self._model:
             raise CloudError("Не заданы адрес API и модель в настройках ИИ.")
+        if "llm.api.cloud.yandex.net" in self._url:
+            problem = yandex_model_error(self._model)
+            if problem:
+                raise CloudError(problem)
         key = self._key if self._key is not None else get_secret(OPENAI_KEY)
         headers = {"Content-Type": "application/json"}
         if key:

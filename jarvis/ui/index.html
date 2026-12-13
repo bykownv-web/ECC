@@ -17,7 +17,7 @@
       </svg>
       <div>
         <div class="brand-title">J.A.R.V.I.S.</div>
-        <div class="brand-sub">Персональный ассистент · v7.0</div>
+        <div class="brand-sub">Персональный ассистент · <span id="app-version">…</span></div>
       </div>
     </div>
     <div class="ticker" aria-hidden="true">
@@ -499,6 +499,22 @@
               <input id="co-phone" type="text" placeholder="Телефон">
               <input id="co-email" type="text" placeholder="E-mail">
             </div>
+          </fieldset>
+          <fieldset>
+            <legend>iPhone</legend>
+            <label class="check"><input type="checkbox" id="mobile-enabled"> Мобильный сервер для PWA</label>
+            <label for="mobile-host">Кто может подключиться</label>
+            <select id="mobile-host">
+              <option value="127.0.0.1">Только этот компьютер</option>
+              <option value="0.0.0.0">Сеть Wi-Fi и Tailscale</option>
+            </select>
+            <label for="mobile-port">Порт</label>
+            <input id="mobile-port" type="number" min="1024" max="65535" value="8765">
+            <label class="check"><input type="checkbox" id="allow-pc"> Разрешить с телефона управлять этим компьютером</label>
+            <div id="mobile-status" class="hint">Сервер выключен.</div>
+            <img id="mobile-qr" alt="QR для Safari" class="mobile-qr" hidden>
+            <div id="mobile-link" class="hint"></div>
+            <div class="hint">На iPhone откройте ссылку в Safari и выберите «Поделиться → На экран Домой». Токен попадёт в приложение из ссылки.</div>
           </fieldset>
           <fieldset>
             <legend>Telegram</legend>

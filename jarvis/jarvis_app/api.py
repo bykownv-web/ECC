@@ -26,7 +26,6 @@ from .config import (
     set_elevenlabs_key,
 )
 from .notify import (
-    REMOTE_BLOCKED_TOOLS,
     SMTP_KEY,
     SMTP_PRESETS,
     Mailer,
@@ -34,9 +33,10 @@ from .notify import (
     TelegramBot,
     TelegramError,
     get_secret,
+    remote_blocked_tools,
     set_secret,
 )
-from .procurement import ProcurementError, summary_text
+from .procurement import ProcurementError, analyze, summary_text
 from .relevance import DEFAULT_MINUS_WORDS
 from .tender import TenderError, TenderWorkspace
 from .tools import ToolBox, ToolError, to_bool, to_int, to_number
@@ -168,14 +168,19 @@ def clean_procurement(values: Any) -> dict[str, Any]:
 
 
 class RemoteToolBox:
-    """Инструменты для команд из Telegram: то же, что в окне, кроме опасных действий."""
+    """Инструменты для Telegram и телефона: закупки и диалог, без управления компьютером."""
 
-    def __init__(self, toolbox: ToolBox) -> None:
+    def __init__(self, toolbox: ToolBox, config: Config | None = None) -> None:
         self._toolbox = toolbox
+        self._config = config
 
     def execute(self, name: str, args: dict[str, Any]) -> str:
-        if name in REMOTE_BLOCKED_TOOLS:
-            raise ToolError("Это действие нельзя выполнить из Telegram — только с компьютера.")
+        cfg = self._config if self._config is not None else getattr(self._toolbox, "config", None)
+        if name in remote_blocked_tools(cfg):
+            raise ToolError(
+                "Управление компьютером с телефона выключено. "
+                "Его можно включить в настройках Джарвиса на компьютере."
+            )
         if name == "prepare_tender" and self._toolbox.tender_runner is not None:
             return self._toolbox.tender_runner(str((args or {}).get("number") or ""), remote=True)
         return self._toolbox.execute(name, args)
@@ -195,6 +200,11 @@ class JarvisApi:
         self._agent_watch = AgentWatch(BUS)
         set_agents_emitter(self._emit)
         self._busy = threading.Event()
+        self._listeners: list[Any] = []
+        self._listeners_lock = threading.Lock()
+        self._mobile_server = None
+        self._mobile_thread = None
+        self._mobile_token = ""
         self._monitor_stop: threading.Event | None = None
         self._monitor_lock = threading.Lock()
         self._shortcut_started = False
@@ -208,7 +218,9 @@ class JarvisApi:
         self._speaker.eleven_key = get_elevenlabs_key
         self._speaker.on_error = lambda text: self._emit("error", {"text": text})
         self._apply_voice_settings()
-        self._remote_brain = Brain(config, RemoteToolBox(self._toolbox))  # Telegram — отдельная история диалога
+        remote_tools = RemoteToolBox(self._toolbox, config)
+        self._remote_brain = Brain(config, remote_tools)  # Telegram — отдельная история диалога
+        self._mobile_brain = Brain(config, remote_tools)  # iPhone — своя история, те же ограничения
         self._telegram = TelegramBot(config, self._on_telegram_message, self._emit)
         self._mailer = Mailer(config)
         self._notifier = Notifier(self._telegram, self._mailer, config, on_error=lambda text: self._emit("error", {"text": text}))
@@ -230,6 +242,85 @@ class JarvisApi:
             _log_error(exc)
         if (self._config.get("analyst", {}) or {}).get("enabled"):
             self.set_monitoring(True)
+        self._start_mobile()
+
+    def _start_mobile(self) -> None:
+        cfg = self._config.get("mobile") or {}
+        previous = self._mobile_server
+        if previous is not None:
+            previous.should_exit = True
+            self._mobile_server = None
+        if not to_bool(cfg.get("enabled"), False):
+            return
+        host = str(cfg.get("host") or "127.0.0.1")
+        if host not in ("127.0.0.1", "0.0.0.0"):
+            host = "127.0.0.1"
+        port = max(1024, min(65535, to_int(cfg.get("port"), 8765)))
+        try:
+            self.ensure_mobile_token()
+            from .mobile_server import serve_in_thread
+
+            self._mobile_server, self._mobile_thread = serve_in_thread(self, host, port)
+        except Exception as exc:
+            _log_error(exc)
+            self._mobile_server = None
+            self._emit("error", {"text": f"Мобильный сервер не запустился: {exc}"})
+
+    def ensure_mobile_token(self) -> str:
+        if len(self._mobile_token) >= 24:
+            return self._mobile_token
+        from .secrets import MOBILE_TOKEN_KEY
+        from .secrets import get_secret as read_secret
+        from .secrets import set_secret as write_secret
+
+        token = read_secret(MOBILE_TOKEN_KEY)
+        if len(token) < 24:
+            import secrets as pysecrets
+
+            token = pysecrets.token_urlsafe(32)
+            if not write_secret(MOBILE_TOKEN_KEY, token):
+                raise OSError("Не удалось сохранить токен мобильного доступа.")
+        self._mobile_token = token
+        return token
+
+    def mobile_setup(self) -> dict[str, Any]:
+        """Адрес, токен и QR для экрана настроек на компьютере. В мобильный API токен не отдаётся."""
+        from .mobile_server import describe_setup
+
+        try:
+            token = self.ensure_mobile_token()
+        except OSError as exc:
+            return {"ok": False, "text": str(exc)}
+        cfg = self._config.get("mobile") or {}
+        described = describe_setup(
+            host=str(cfg.get("host") or "127.0.0.1"),
+            port=max(1024, min(65535, to_int(cfg.get("port"), 8765))),
+            token=token,
+            running=self._mobile_thread is not None and self._mobile_thread.is_alive(),
+        )
+        described["ok"] = True
+        described["enabled"] = to_bool(cfg.get("enabled"), False)
+        return described
+
+    def ask_mobile(self, text: str) -> str:
+        text = str(text or "").strip()
+        if not text:
+            return ""
+        self._emit("user", {"text": text, "source": "mobile"})
+        answer = self._mobile_brain.ask(text)
+        self._emit("assistant", {"text": answer, "source": "mobile"})
+        return answer
+
+    def search_mobile(self, params: dict[str, Any]) -> dict[str, Any]:
+        params = clean_procurement(params or {})
+        if params:
+            self._config.update({"procurement": params})
+        found, notes = self._toolbox.run_procurement_search()
+        return {"items": [p.to_dict() for p in found], "analytics": analyze(found), "notes": notes}
+
+    def tender_mobile(self, number: str) -> dict[str, Any]:
+        text = self._tender_from_chat(str(number or ""), remote=True)
+        return {"ok": True, "text": text, "state": self._tender.snapshot()}
 
     # ---------- служебное ----------
     def _attach(self, window) -> None:
@@ -241,13 +332,28 @@ class JarvisApi:
                 self._agent_watch.observe(event, payload)
             except Exception:  # журнал агентов не должен мешать основной работе
                 pass
+        data = json.dumps({"event": event, "payload": payload}, ensure_ascii=True, default=str)
+        with self._listeners_lock:
+            listeners = list(self._listeners)
+        for listener in listeners:
+            try:
+                listener(event, payload)
+            except Exception:
+                pass
         if self._window is None:
             return
-        data = json.dumps({"event": event, "payload": payload}, ensure_ascii=True, default=str)
         try:
             self._window.evaluate_js(f"window.jarvis && window.jarvis.onEvent({data})")
         except Exception:
             pass
+
+    def add_event_listener(self, listener) -> None:
+        with self._listeners_lock:
+            self._listeners.append(listener)
+
+    def remove_event_listener(self, listener) -> None:
+        with self._listeners_lock:
+            self._listeners = [item for item in self._listeners if item is not listener]
 
     def _on_tool(self, name: str) -> None:
         self._emit("tool", {"text": TOOL_LABELS.get(name, name)})
@@ -405,6 +511,32 @@ class JarvisApi:
         proc = clean_procurement(values.get("procurement"))
         if proc:
             clean["procurement"] = proc
+        warning = ""
+        if clean.get("openai_preset") == "yandex" or (
+            "openai_model" in clean and str(self._config.get("openai_preset") or "") == "yandex" and "openai_preset" not in clean
+        ):
+            from .cloud_llm import yandex_model_error
+
+            problem = yandex_model_error(str(clean.get("openai_model") or self._config.get("openai_model") or ""))
+            if problem and "openai_model" in clean:
+                clean.pop("openai_model")
+                warning = problem
+        remote = values.get("remote")
+        if isinstance(remote, dict) and "allow_pc_control" in remote:
+            clean["remote"] = {"allow_pc_control": to_bool(remote.get("allow_pc_control"), False)}
+        mobile_changed = False
+        mobile = values.get("mobile")
+        if isinstance(mobile, dict):
+            host = str(mobile.get("host") or "127.0.0.1").strip()
+            if host not in ("127.0.0.1", "0.0.0.0"):
+                host = "127.0.0.1"
+                warning = warning or "Адрес мобильного сервера может быть только 127.0.0.1 или 0.0.0.0."
+            clean["mobile"] = {
+                "enabled": to_bool(mobile.get("enabled"), True),
+                "host": host,
+                "port": max(1024, min(65535, to_int(mobile.get("port"), 8765))),
+            }
+            mobile_changed = clean["mobile"] != (self._config.get("mobile") or {})
         old_interval = (self._config.get("procurement", {}) or {}).get("monitor_interval_min")
         if "apps" in clean:
             # Список программ заменяется целиком, чтобы удалённые пункты не возвращались.
@@ -413,7 +545,12 @@ class JarvisApi:
         self._apply_voice_settings()
         if "monitor_interval_min" in proc and proc["monitor_interval_min"] != old_interval and self._monitor_stop is not None:
             self.set_monitoring(True)  # новый интервал вступает в силу сразу
-        return self.get_state()
+        if mobile_changed:
+            self._start_mobile()
+        state = self.get_state()
+        if warning:
+            state["warning"] = warning
+        return state
 
     def _apply_voice_settings(self) -> None:
         self._speaker.enabled = bool(self._config.get("voice_enabled", True))
@@ -936,7 +1073,8 @@ class JarvisApi:
             lambda: self._monitor_stop.set() if self._monitor_stop is not None else None,
             lambda: self._listener.stop_background() if self._listener is not None else None,
             self._speaker.stop,
-            self._toolbox.reminders.cancel_all,
+            self._toolbox.reminders.stop,
+            lambda: setattr(self._mobile_server, "should_exit", True) if self._mobile_server is not None else None,
         ]
         for step in steps:  # одна ошибка не должна мешать остановить остальное
             try:
