@@ -22,7 +22,11 @@ permissions:
 jobs:
   ipa:
     name: Test and build unsigned IPA
-    runs-on: macos-latest
+    # macos-latest is arm64 (macOS 26). In December 2026 those hosted
+    # runners often never start and GitHub cancels the job after ~15–25
+    # minutes ("not acquired by Runner of type hosted"). The Intel image
+    # is a separate pool and still has a current Xcode.
+    runs-on: macos-15-intel
     timeout-minutes: 45
     permissions:
       contents: write
