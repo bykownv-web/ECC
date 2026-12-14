@@ -1,0 +1,162 @@
+name: iOS
+
+on:
+  push:
+    branches:
+      - main
+      - 'cursor/**'
+    tags:
+      - 'ios-v*'
+    paths:
+      - 'ios/**'
+      - '.github/workflows/ios-build.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ios-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  ipa:
+    name: Test and build unsigned IPA
+    # macos-latest is arm64 (macOS 26). In December 2026 those hosted
+    # runners often never start and GitHub cancels the job after ~15–25
+    # minutes ("not acquired by Runner of type hosted"). The Intel image
+    # is a separate pool and still has a current Xcode.
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Select Xcode
+        run: |
+          set -euo pipefail
+          xcode-select -p
+          xcodebuild -version
+
+      - name: JarvisKit tests
+        run: swift test --package-path ios/JarvisKit
+
+      - name: Install XcodeGen
+        run: |
+          set -euo pipefail
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          export HOMEBREW_NO_INSTALL_CLEANUP=1
+          brew install xcodegen
+          xcodegen --version
+
+      - name: Generate Xcode project
+        run: |
+          set -euo pipefail
+          cd ios
+          xcodegen generate
+          test -d Jarvis.xcodeproj
+
+      - name: Simulator unit tests
+        run: |
+          set -euo pipefail
+          DEST=$(python3 - <<'PY'
+          import json, subprocess, sys
+          raw = subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"], text=True)
+          data = json.loads(raw)
+          names = []
+          for runtime, devices in data.get("devices", {}).items():
+              if "iOS" not in runtime:
+                  continue
+              for device in devices:
+                  if device.get("isAvailable", True) and device.get("name"):
+                      names.append(device["name"])
+          preferred = [
+              "iPhone 16 Pro Max",
+              "iPhone 16 Pro",
+              "iPhone 16",
+              "iPhone 17 Pro Max",
+              "iPhone 17 Pro",
+              "iPhone 17",
+          ]
+          for name in preferred:
+              if name in names:
+                  print(f"platform=iOS Simulator,name={name},OS=latest")
+                  raise SystemExit(0)
+          iphones = [name for name in names if name.startswith("iPhone")]
+          if not iphones:
+              print("no iPhone simulator", file=sys.stderr)
+              print("\n".join(sorted(set(names))), file=sys.stderr)
+              raise SystemExit(1)
+          print(f"platform=iOS Simulator,name={iphones[-1]},OS=latest")
+          PY
+          )
+          echo "Simulator destination: $DEST"
+          xcodebuild test \
+            -project ios/Jarvis.xcodeproj \
+            -scheme Jarvis \
+            -configuration Debug \
+            -destination "$DEST" \
+            -derivedDataPath "${RUNNER_TEMP}/jarvis-sim" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+      - name: Build unsigned iOS app
+        run: |
+          set -euo pipefail
+          xcodebuild build \
+            -project ios/Jarvis.xcodeproj \
+            -scheme Jarvis \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "${RUNNER_TEMP}/jarvis-device" \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+          APP=$(find "${RUNNER_TEMP}/jarvis-device/Build/Products" -type d -name 'Jarvis.app' | head -n 1)
+          test -n "$APP"
+          echo "App bundle: $APP"
+          file "$APP/Jarvis"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist" | grep -qx 'com.bykownv.jarvis'
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$APP/Info.plist" | grep -qx 'Джарвис'
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Info.plist" | grep -qx 'Jarvis'
+          /usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP/Info.plist"
+          test -n "$(/usr/libexec/PlistBuddy -c 'Print :NSMicrophoneUsageDescription' "$APP/Info.plist")"
+          test -n "$(/usr/libexec/PlistBuddy -c 'Print :NSSpeechRecognitionUsageDescription' "$APP/Info.plist")"
+          test -f "$APP/Assets.car"
+          python3 ios/scripts/package_ipa.py --app "$APP" --output "$GITHUB_WORKSPACE/Jarvis.ipa" --bundle-name 'Джарвис.app'
+          unzip -l Jarvis.ipa | head -n 30
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Jarvis.ipa
+          path: Jarvis.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Attach IPA to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/ios-v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          notes=$(printf '%s\n' \
+            'Неподписанный IPA приложения «Джарвис».' \
+            'Sideloadly на Windows подписывает его вашим Apple ID.' \
+            'Как поставить на iPhone: ios/README.md')
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" Jarvis.ipa --clobber
+          else
+            gh release create "$tag" Jarvis.ipa \
+              --title "Джарвис ${tag}" \
+              --notes "$notes" \
+              --latest=false
+          fi
